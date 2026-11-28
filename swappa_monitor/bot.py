@@ -12,7 +12,7 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .commands import CommandError, parse_watch_args
 from .config import Settings
@@ -25,6 +25,11 @@ from .storage import open_store
 log = logging.getLogger(__name__)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 EXAMPLE = "https://swappa.com/listings/apple-iphone-15-pro"
+PENDING_TTL_S = 300   # tiempo para escribir el número tras tocar un botón de /list
+
+
+def btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data)
 
 
 # ====================================================================================== ayuda
@@ -32,7 +37,7 @@ def help_pages(min_interval_s: int) -> dict[str, tuple[str, str]]:
     """Secciones de /help: clave -> (texto del botón, contenido HTML)."""
     min_iv = human_interval(min_interval_s)
     return {
-        "home": ("🏠 Inicio", f"""💚 <b>Swappa Monitor</b>
+        "home": ("🏠 Inicio", """💚 <b>Swappa Monitor</b>
 
 Vigilo Swappa por ti y te aviso cuando aparece un anuncio que cumple tus filtros o cuando uno baja de precio.
 
@@ -90,15 +95,16 @@ Todos son opcionales y se pueden combinar.
 ✏️ Separa varios valores con comas, sin espacios. Si un valor lleva espacios, ponlo entre comillas."""),
         "manage": ("📋 Gestionar", """📋 <b>Gestionar tus alertas</b>
 
-/list · Ver tus alertas, con botones para revisar, pausar o eliminar
-/check 3 · Revisar ahora y mostrar todo lo que cumple
-/pause 3 · Pausar una alerta
-/resume 3 · Reanudarla
-/delete 3 · Eliminarla
-/debug 3 · Diagnóstico si dejan de llegar avisos
-/id · Ver tu chat ID
+/list · Ver tus alertas, con botones para revisar, pausar, reanudar o eliminar
 
-🔢 El número es el de cada alerta en /list."""),
+Si ya sabes el número de la alerta, también puedes escribirlo directamente:
+/check 3 · Revisar ahora y mostrar todo lo que cumple
+/pause 3 · Pausar
+/resume 3 · Reanudar
+/delete 3 · Eliminar
+/debug 3 · Diagnóstico si dejan de llegar avisos
+
+/id · Ver tu chat ID"""),
         "how": ("⚙️ Cómo funciona", f"""⚙️ <b>Cómo funciona</b>
 
 🔔 <b>Solo lo nuevo</b>
@@ -115,17 +121,14 @@ Si pones precio máximo, ordeno por precio y reviso páginas hasta pasar tu máx
     }
 
 
-HELP_ORDER = ["create", "filters", "manage", "how"]
-
-
 def help_keyboard(current: str, pages: dict[str, tuple[str, str]]) -> InlineKeyboardMarkup:
-    def btn(key: str) -> InlineKeyboardButton:
+    def b(key: str) -> InlineKeyboardButton:
         label = pages[key][0]
-        return InlineKeyboardButton(f"· {label} ·" if key == current else label, callback_data=f"help:{key}")
+        return btn(f"· {label} ·" if key == current else label, f"help:{key}")
 
-    rows = [[btn("create"), btn("filters")], [btn("manage"), btn("how")]]
+    rows = [[b("create"), b("filters")], [b("manage"), b("how")]]
     if current != "home":
-        rows.append([btn("home")])
+        rows.append([b("home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -147,7 +150,7 @@ def watch_card(w: Watch, now: int) -> str:
 def list_text(watches: list[Watch]) -> str:
     now = int(time.time())
     head = f"📋 <b>Tus alertas</b> · {plural(len(watches), 'alerta')}"
-    foot = "<i>Usa los botones para revisar, pausar o eliminar.</i>"
+    foot = "<i>Elige una acción y luego escribe el número de la alerta.</i>"
     text = f"{head}\n\n" + "\n\n".join(watch_card(w, now) for w in watches) + f"\n\n{foot}"
     if len(text) <= 4000:
         return text
@@ -157,18 +160,20 @@ def list_text(watches: list[Watch]) -> str:
     return f"{head}\n\n" + "\n".join(lines) + f"\n\n{foot}"
 
 
-def list_keyboard(watches: list[Watch], confirm_delete: int | None = None) -> InlineKeyboardMarkup:
-    rows = []
-    for w in watches:
-        if confirm_delete == w.id:
-            rows.append([InlineKeyboardButton(f"✅ Sí, eliminar #{w.id}", callback_data=f"delok:{w.id}"),
-                         InlineKeyboardButton("↩️ Cancelar", callback_data="list")])
-            continue
-        toggle = (InlineKeyboardButton("▶️ Reanudar", callback_data=f"res:{w.id}") if w.paused
-                  else InlineKeyboardButton("⏸️ Pausar", callback_data=f"pau:{w.id}"))
-        rows.append([InlineKeyboardButton(f"🔍 Revisar #{w.id}", callback_data=f"chk:{w.id}"), toggle,
-                     InlineKeyboardButton("🗑️ Eliminar", callback_data=f"del:{w.id}")])
-    return InlineKeyboardMarkup(rows)
+def list_keyboard() -> InlineKeyboardMarkup:
+    # Pausar/Reanudar va a lo ancho: el texto completo cabe y Eliminar no queda en el centro.
+    return InlineKeyboardMarkup([
+        [btn("🔍 Revisar", "act:chk"), btn("🗑️ Eliminar", "act:del")],
+        [btn("⏯️ Pausar o Reanudar", "act:tog")],
+    ])
+
+
+ACTION_PROMPTS = {
+    "chk": "🔍 <b>Revisar una alerta</b>\n✏️ Escribe el número de la alerta que quieres revisar ahora.",
+    "tog": "⏯️ <b>Pausar o Reanudar</b>\n✏️ Escribe el número de la alerta que quieres pausar o reanudar.",
+    "del": "🗑️ <b>Eliminar una alerta</b>\n✏️ Escribe el número de la alerta que quieres eliminar.",
+}
+CANCEL_KB = InlineKeyboardMarkup([[btn("↩️ Cancelar", "cancel")]])
 
 
 def _id_arg(context: ContextTypes.DEFAULT_TYPE) -> int | None:
@@ -180,13 +185,8 @@ def _id_arg(context: ContextTypes.DEFAULT_TYPE) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _need_number(example: str) -> str:
-    return (f"🔢 Indica el número de la alerta, por ejemplo: <code>{example}</code>\n"
-            f"Los números aparecen en /list.")
-
-
 def _not_found(wid: int) -> str:
-    return f"❌ No encontré la alerta #{wid}.\nRevisa tus alertas con /list."
+    return f"❌ No tienes ninguna alerta con el número #{wid}.\nRevisa tus alertas con /list."
 
 
 # ====================================================================================== bot
@@ -199,19 +199,20 @@ class MonitorBot:
         self.help = help_pages(settings.min_interval_s)
 
     # ------------------------------------------------------------------ util
-    async def send(self, app_or_bot, chat_id: str | int, text: str, reply_markup=None) -> None:
+    async def send(self, app_or_bot, chat_id: str | int, text: str, reply_markup=None):
         # Application -> .bot. Ojo: telegram.Bot también tiene .bot, pero es el User del propio bot.
         bot = app_or_bot.bot if isinstance(app_or_bot, Application) else app_or_bot
         try:
-            await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
-                                   link_preview_options=NO_PREVIEW, reply_markup=reply_markup)
+            return await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
+                                          link_preview_options=NO_PREVIEW, reply_markup=reply_markup)
         except BadRequest as e:  # HTML inválido: se manda como texto plano
             log.warning("Fallo de formato HTML (%s); envío texto plano", e)
-            await bot.send_message(chat_id=chat_id, text=re.sub(r"<[^>]+>", "", text),
-                                   link_preview_options=NO_PREVIEW, reply_markup=reply_markup)
+            return await bot.send_message(chat_id=chat_id, text=re.sub(r"<[^>]+>", "", text),
+                                          link_preview_options=NO_PREVIEW, reply_markup=reply_markup)
 
-    async def reply(self, update: Update, text: str, reply_markup=None) -> None:
-        await update.effective_message.reply_html(text, link_preview_options=NO_PREVIEW, reply_markup=reply_markup)
+    async def reply(self, update: Update, text: str, reply_markup=None):
+        return await update.effective_message.reply_html(text, link_preview_options=NO_PREVIEW,
+                                                         reply_markup=reply_markup)
 
     def guard(handler):  # noqa: N805 - decorador interno
         @functools.wraps(handler)
@@ -235,6 +236,31 @@ class MonitorBot:
         for text in outcome.messages:
             await self.send(bot, w.chat_id, text)
 
+    @staticmethod
+    async def _edit(q, text: str, markup) -> None:
+        try:
+            await q.edit_message_text(text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW,
+                                      reply_markup=markup)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():  # tocar la sección que ya está abierta
+                raise
+
+    async def _refresh_list(self, context, chat_id: str) -> None:
+        """Actualiza el último /list del chat tras pausar, reanudar o eliminar (si sigue existiendo)."""
+        mid = context.chat_data.get("list_msg")
+        if not mid:
+            return
+        watches = self.store.list_watches(chat_id)
+        text = list_text(watches) if watches else "📭 <b>Ya no tienes alertas.</b>\nCrea una nueva con /watch."
+        try:
+            await context.bot.edit_message_text(text, chat_id=chat_id, message_id=mid, parse_mode=ParseMode.HTML,
+                                                link_preview_options=NO_PREVIEW,
+                                                reply_markup=list_keyboard() if watches else None)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                log.info("No pude actualizar /list (%s)", e)
+                context.chat_data.pop("list_msg", None)
+
     # ------------------------------------------------------------------ ayuda
     @guard
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -253,15 +279,13 @@ class MonitorBot:
                 update,
                 "✍️ <b>Crea una alerta</b> enviándome la URL de Swappa y tus filtros:\n"
                 f"<code>/watch {EXAMPLE} max=550 cond=mint,good</code>",
-                InlineKeyboardMarkup([[InlineKeyboardButton("🆕 Ver ejemplos", callback_data="help:create"),
-                                       InlineKeyboardButton("🎛️ Ver filtros", callback_data="help:filters")]]))
+                InlineKeyboardMarkup([[btn("🆕 Ver ejemplos", "help:create"), btn("🎛️ Ver filtros", "help:filters")]]))
             return
         try:
             spec = parse_watch_args(parts[1], self.s.default_interval_s, self.s.min_interval_s)
         except CommandError as e:
-            await self.reply(
-                update, f"❌ <b>No pude crear la alerta</b>\n{escape(str(e))}",
-                InlineKeyboardMarkup([[InlineKeyboardButton("🎛️ Ver filtros", callback_data="help:filters")]]))
+            await self.reply(update, f"❌ <b>No pude crear la alerta</b>\n{escape(str(e))}",
+                             InlineKeyboardMarkup([[btn("🎛️ Ver filtros", "help:filters")]]))
             return
         w = self.store.add_watch(str(update.effective_chat.id), spec.url, spec.name, spec.filters, spec.interval_s)
         lines = [f"✅ <b>Alerta creada</b> · #{w.id}", f"📱 <b>{escape(w.name)}</b>", *filter_lines(w.filters),
@@ -274,67 +298,119 @@ class MonitorBot:
     async def cmd_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         watches = self.store.list_watches(str(update.effective_chat.id))
         if not watches:
-            await self.reply(
-                update, "📭 <b>Aún no tienes alertas.</b>\nCrea la primera con /watch.",
-                InlineKeyboardMarkup([[InlineKeyboardButton("🆕 ¿Cómo crear una?", callback_data="help:create")]]))
+            await self.reply(update, "📭 <b>Aún no tienes alertas.</b>\nCrea la primera con /watch.",
+                             InlineKeyboardMarkup([[btn("🆕 ¿Cómo crear una?", "help:create")]]))
             return
-        await self.send(context.bot, update.effective_chat.id, list_text(watches), list_keyboard(watches))
+        sent = await self.send(context.bot, update.effective_chat.id, list_text(watches), list_keyboard())
+        if sent is not None:
+            context.chat_data["list_msg"] = sent.message_id
 
-    # ------------------------------------------------------------------ gestionar
+    # ------------------------------------------------------------------ acciones: pedir número
+    async def _ask_number(self, update: Update, context, action: str, note: str = "") -> None:
+        msg = await self.reply(update, ACTION_PROMPTS[action] + (f"\n\n{note}" if note else ""), CANCEL_KB)
+        context.chat_data["pending"] = {"action": action, "until": time.time() + PENDING_TTL_S,
+                                        "prompt": getattr(msg, "message_id", None)}
+
+    async def _do_action(self, update: Update, context, action: str, w: Watch) -> None:
+        """Ejecuta la acción elegida sobre la alerta `w` (ya validada para este chat)."""
+        chat_id = str(update.effective_chat.id)
+        if action == "chk":
+            await self.reply(update, f"🔍 Revisando {alert_title(w)}…")
+            await self._run_and_send(context.bot, w)
+        elif action == "pause" and w.paused:
+            await self.reply(update, f"⏸️ {alert_title(w)} ya estaba pausada.\nReanúdala con /resume {w.id}.")
+        elif action == "resume" and not w.paused:
+            await self.reply(update, f"▶️ {alert_title(w)} ya está activa.\n"
+                                     f"La reviso cada {human_interval(w.interval_s)}.")
+        elif action in ("tog", "pause"):
+            if w.paused and action == "tog":
+                await self.reply(update, f"⏸️ {alert_title(w)} está pausada.\n¿Quieres reanudarla?",
+                                 InlineKeyboardMarkup([[btn("✅ Sí, reanudar", f"res:yes:{w.id}"),
+                                                        btn("❌ No", "no")]]))
+                return
+            self.store.set_paused(w.id, chat_id, True)
+            await self.reply(update, f"⏸️ Pausé {alert_title(w)}.\nNo la revisaré hasta que la reanudes.")
+            await self._refresh_list(context, chat_id)
+        elif action == "resume":
+            self.store.set_paused(w.id, chat_id, False)
+            await self.reply(update, f"▶️ Reanudé {alert_title(w)}.\nLa revisaré cada {human_interval(w.interval_s)}.")
+            await self._refresh_list(context, chat_id)
+        elif action == "del":
+            await self.reply(update, f"🗑️ ¿Eliminar {alert_title(w)}?\n<i>Esta acción no se puede deshacer.</i>",
+                             InlineKeyboardMarkup([[btn("🗑️ Sí, eliminar", f"rm:yes:{w.id}"), btn("❌ No", "no")]]))
+
     @guard
-    async def cmd_delete(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        wid = _id_arg(context)
-        if wid is None:
-            await self.reply(update, _need_number("/delete 3") +
-                             "\n\n<i>Los IDs del bot antiguo (reminder_…) ya no sirven.</i>")
+    async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Respuesta a «Escribe el número de la alerta…»."""
+        pending = context.chat_data.get("pending")
+        text = (update.effective_message.text or "").strip()
+        if not pending or pending["until"] < time.time():
+            context.chat_data.pop("pending", None)
+            url = re.search(r"https?://(?:www\.)?swappa\.com/\S+", text)
+            if url:  # pegó una URL de Swappa sin /watch
+                await self.reply(update, "💡 Para vigilar esa búsqueda, envíame:\n"
+                                         f"<code>/watch {escape(url.group(0))} max=500</code>\n"
+                                         "Cambia el precio y añade los filtros que quieras.",
+                                 InlineKeyboardMarkup([[btn("🎛️ Ver filtros", "help:filters")]]))
+                return
+            await self.reply(update, "🤔 No entendí ese mensaje.\nUsa /list para ver tus alertas o /help para "
+                                     "ver todo lo que puedo hacer.")
             return
+        m = re.fullmatch(r"#?\s*(\d+)", text)
+        if not m:
+            await self.reply(update, "🔢 Escribe solo el número de la alerta, por ejemplo: <b>15</b>", CANCEL_KB)
+            return
+        wid = int(m.group(1))
         w = self.store.get_watch(wid, str(update.effective_chat.id))
-        if w is None or not self.store.delete_watch(wid, str(update.effective_chat.id)):
-            await self.reply(update, _not_found(wid))
+        if w is None:
+            await self.reply(update, f"❌ No tienes ninguna alerta con el número #{wid}.\n"
+                                     f"Escribe otro número o toca Cancelar.", CANCEL_KB)
             return
-        await self.reply(update, f"🗑️ Eliminé la alerta {alert_title(w)}.")
+        context.chat_data.pop("pending", None)
+        if pending.get("prompt"):  # la pregunta ya está respondida: quita su botón Cancelar
+            try:
+                await context.bot.edit_message_reply_markup(chat_id=update.effective_chat.id,
+                                                            message_id=pending["prompt"], reply_markup=None)
+            except BadRequest:
+                pass
+        await self._do_action(update, context, pending["action"], w)
 
-    async def _set_pause(self, update: Update, context: ContextTypes.DEFAULT_TYPE, paused: bool):
+    # ------------------------------------------------------------------ comandos con número
+    async def _command(self, update: Update, context, action: str, prompt_action: str) -> None:
         wid = _id_arg(context)
         if wid is None:
-            await self.reply(update, _need_number("/pause 3" if paused else "/resume 3"))
+            note = ("<i>Los IDs del bot antiguo (reminder_…) ya no sirven: usa los números de /list.</i>"
+                    if context.args else "")
+            await self._ask_number(update, context, prompt_action, note)
             return
         w = self.store.get_watch(wid, str(update.effective_chat.id))
         if w is None:
             await self.reply(update, _not_found(wid))
             return
-        self.store.set_paused(wid, str(update.effective_chat.id), paused)
-        if paused:
-            await self.reply(update, f"⏸️ Pausé {alert_title(w)}.\nReanúdala con /resume {wid}.")
-        else:
-            await self.reply(update, f"▶️ Reanudé {alert_title(w)}.\nLa revisaré cada {human_interval(w.interval_s)}.")
-
-    @guard
-    async def cmd_pause(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await self._set_pause(update, context, True)
-
-    @guard
-    async def cmd_resume(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await self._set_pause(update, context, False)
+        await self._do_action(update, context, action, w)
 
     @guard
     async def cmd_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        wid = _id_arg(context)
-        if wid is None:
-            await self.reply(update, _need_number("/check 3"))
-            return
-        w = self.store.get_watch(wid, str(update.effective_chat.id))
-        if w is None:
-            await self.reply(update, _not_found(wid))
-            return
-        await self.reply(update, f"🔍 Revisando {alert_title(w)}…")
-        await self._run_and_send(context.bot, w)
+        await self._command(update, context, "chk", "chk")
+
+    @guard
+    async def cmd_pause(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self._command(update, context, "pause", "tog")
+
+    @guard
+    async def cmd_resume(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self._command(update, context, "resume", "tog")
+
+    @guard
+    async def cmd_delete(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self._command(update, context, "del", "del")
 
     @guard
     async def cmd_debug(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         wid = _id_arg(context)
         if wid is None:
-            await self.reply(update, _need_number("/debug 3"))
+            await self.reply(update, "🛠️ Indica el número de la alerta, por ejemplo: <code>/debug 3</code>\n"
+                                     "Los números aparecen en /list.")
             return
         w = self.store.get_watch(wid, str(update.effective_chat.id))
         if w is None:
@@ -371,60 +447,64 @@ class MonitorBot:
 
         if data.startswith("help:"):
             key = data.split(":", 1)[1]
-            if key not in self.help:
+            await q.answer()
+            if key in self.help:
+                await self._edit(q, self.help[key][1], help_keyboard(key, self.help))
+            return
+
+        if data.startswith("act:") and data[4:] in ACTION_PROMPTS:   # botones de /list
+            await q.answer()
+            if q.message is not None:
+                context.chat_data["list_msg"] = q.message.message_id
+            await self._ask_number(update, context, data[4:])
+            return
+
+        if data == "cancel":
+            context.chat_data.pop("pending", None)
+            await q.answer("Cancelado")
+            await self._edit(q, "↩️ <i>Acción cancelada.</i>", None)
+            return
+
+        if data == "no":
+            await q.answer()
+            await self._edit(q, "👌 <i>Entendido, no cambié nada.</i>", None)
+            return
+
+        m = re.fullmatch(r"(res|rm):yes:(\d+)", data)
+        if m:
+            wid = int(m.group(2))
+            w = self.store.get_watch(wid, chat_id)
+            if w is None:
                 await q.answer()
+                await self._edit(q, f"❌ La alerta #{wid} ya no existe.", None)
                 return
-            await q.answer()
-            await self._edit(q, self.help[key][1], help_keyboard(key, self.help))
+            if m.group(1) == "res":
+                self.store.set_paused(wid, chat_id, False)
+                await q.answer("▶️ Reanudada")
+                await self._edit(q, f"▶️ Reanudé {alert_title(w)}.\nLa revisaré cada {human_interval(w.interval_s)}.",
+                                 None)
+            else:
+                self.store.delete_watch(wid, chat_id)
+                await q.answer("🗑️ Eliminada")
+                await self._edit(q, f"🗑️ Eliminé {alert_title(w)}.", None)
+            await self._refresh_list(context, chat_id)
             return
 
-        if data == "list":
-            await q.answer()
-            await self._refresh_list(q, chat_id)
-            return
-
+        # Botones de mensajes /list anteriores (una fila por alerta): siguen funcionando.
         m = re.fullmatch(r"(chk|pau|res|del|delok):(\d+)", data)
-        if not m:
+        if m:
             await q.answer()
+            if q.message is not None:
+                context.chat_data["list_msg"] = q.message.message_id
+            w = self.store.get_watch(int(m.group(2)), chat_id)
+            if w is None:
+                await self.reply(update, _not_found(int(m.group(2))))
+            else:
+                action = {"chk": "chk", "pau": "pause", "res": "resume", "del": "del", "delok": "del"}[m.group(1)]
+                await self._do_action(update, context, action, w)
+            await self._refresh_list(context, chat_id)
             return
-        action, wid = m.group(1), int(m.group(2))
-        w = self.store.get_watch(wid, chat_id)
-        if w is None:
-            await q.answer(f"❌ La alerta #{wid} ya no existe.", show_alert=True)
-            await self._refresh_list(q, chat_id)
-            return
-
-        if action == "chk":
-            await q.answer(f"🔍 Revisando #{wid}…")
-            await self._run_and_send(context.bot, w)
-        elif action in ("pau", "res"):
-            self.store.set_paused(wid, chat_id, action == "pau")
-            await q.answer(f"⏸️ Alerta #{wid} pausada" if action == "pau" else f"▶️ Alerta #{wid} reanudada")
-            await self._refresh_list(q, chat_id)
-        elif action == "del":
-            await q.answer(f"¿Eliminar la alerta #{wid}? Confírmalo abajo.")
-            watches = self.store.list_watches(chat_id)
-            await self._edit(q, list_text(watches), list_keyboard(watches, confirm_delete=wid))
-        elif action == "delok":
-            self.store.delete_watch(wid, chat_id)
-            await q.answer(f"🗑️ Alerta #{wid} eliminada")
-            await self._refresh_list(q, chat_id)
-
-    async def _refresh_list(self, q, chat_id: str) -> None:
-        watches = self.store.list_watches(chat_id)
-        if not watches:
-            await self._edit(q, "📭 <b>Ya no tienes alertas.</b>\nCrea una nueva con /watch.", None)
-            return
-        await self._edit(q, list_text(watches), list_keyboard(watches))
-
-    @staticmethod
-    async def _edit(q, text: str, markup) -> None:
-        try:
-            await q.edit_message_text(text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW,
-                                      reply_markup=markup)
-        except BadRequest as e:
-            if "not modified" not in str(e).lower():  # tocar la sección que ya está abierta
-                raise
+        await q.answer()
 
     # ------------------------------------------------------------------ errores
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -499,6 +579,7 @@ class MonitorBot:
         for names, fn in handlers:
             app.add_handler(CommandHandler(list(names), fn))
         app.add_handler(CallbackQueryHandler(self.on_button))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, self.on_text))
         app.add_error_handler(self.on_error)
         return app
 
