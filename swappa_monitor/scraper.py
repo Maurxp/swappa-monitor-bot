@@ -31,6 +31,10 @@ log = logging.getLogger(__name__)
 
 BLOCK_TITLE_RE = re.compile(r"just a moment|attention required|access denied|verify you are human|un momento", re.I)
 BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+# Con pocos recursos (Heroku) solo se cargan swappa.com, Cloudflare (su verificación anti-bot) y CDNs comunes:
+# anuncios, analítica e iframes de terceros multiplican la memoria de Chrome y no aportan nada al scraping.
+ALLOWED_HOST_SUFFIXES = ("swappa.com", "cloudflare.com", "jsdelivr.net", "jquery.com", "unpkg.com",
+                         "googleapis.com", "gstatic.com")
 
 # Se ejecuta dentro de la página. Devuelve las tarjetas encontradas sin asumir nombres de clases.
 EXTRACT_JS = r"""
@@ -208,6 +212,7 @@ class SwappaScraper:
         self.s = settings
         self._pw = None
         self._ctx = None
+        self._ua: str | None = None
         self._lock = asyncio.Lock()
         self.engine = "playwright"
         # Varias alertas con la misma URL (p. ej. Good y Mint, o chats distintos) comparten la descarga.
@@ -217,20 +222,22 @@ class SwappaScraper:
     async def start(self) -> None:
         if self._ctx is not None:
             return
-        try:
-            from patchright.async_api import async_playwright  # type: ignore
-            self.engine = "patchright"
-        except ImportError:
-            from playwright.async_api import async_playwright
-        self._pw = await async_playwright().start()
-        self._ctx = await self._launch()
+        if self._pw is None:
+            try:
+                from patchright.async_api import async_playwright  # type: ignore
+                self.engine = "patchright"
+            except ImportError:
+                from playwright.async_api import async_playwright
+            self._pw = await async_playwright().start()
+        self._ctx = await self._launch(user_agent=self._ua)
         # El Chromium headless se delata en el User-Agent ("HeadlessChrome"): lo corregimos.
         page = await self._ctx.new_page()
         ua = await page.evaluate("navigator.userAgent")
         await page.close()
         if "Headless" in ua:
             await self._ctx.close()
-            self._ctx = await self._launch(user_agent=ua.replace("HeadlessChrome", "Chrome"))
+            self._ua = ua.replace("HeadlessChrome", "Chrome")
+            self._ctx = await self._launch(user_agent=self._ua)
         await self._ctx.route("**/*", self._route)
         log.info("Navegador listo (%s, headless=%s)", self.engine, self.s.headless)
 
@@ -247,6 +254,8 @@ class SwappaScraper:
         )
         if self.s.low_resources:
             # Dyno Basic de Heroku: 512 MB y límite de hilos/procesos. Menos procesos de Chrome.
+            # Ojo: --disable-site-isolation-trials / --disable-features=site-per-process,... hacen que la
+            # verificación de Cloudflare falle (probado). La memoria se controla filtrando terceros y reciclando.
             kwargs["args"] += ["--disable-gpu", "--renderer-process-limit=2", "--disable-extensions",
                                "--disable-background-networking", "--disable-component-update",
                                "--no-first-run", "--mute-audio", "--js-flags=--max-old-space-size=256"]
@@ -260,12 +269,26 @@ class SwappaScraper:
             kwargs["proxy"] = {"server": self.s.proxy}
         return await self._pw.chromium.launch_persistent_context(**kwargs)
 
-    @staticmethod
-    async def _route(route) -> None:
-        if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+    async def _route(self, route) -> None:
+        req = route.request
+        if req.resource_type in BLOCKED_RESOURCE_TYPES:
             await route.abort()
-        else:
-            await route.continue_()
+            return
+        if self.s.low_resources and req.url.startswith("http"):
+            host = urlparse(req.url).hostname or ""
+            if not any(host == h or host.endswith("." + h) for h in ALLOWED_HOST_SUFFIXES):
+                await route.abort()
+                return
+        await route.continue_()
+
+    async def _recycle(self) -> None:
+        """Cierra el navegador (no Playwright) para liberar la memoria que Chrome va acumulando.
+        El perfil en disco conserva las cookies; el siguiente fetch lo vuelve a abrir."""
+        if self._ctx is not None:
+            try:
+                await self._ctx.close()
+            finally:
+                self._ctx = None
 
     async def close(self) -> None:
         if self._ctx is not None:
@@ -355,7 +378,6 @@ class SwappaScraper:
                     stop_above: float | None = None) -> ScrapeResult:
         """stop_above: con la URL ordenada por precio ascendente (sort=price_low), deja de pasar páginas
         en cuanto aparece un anuncio más caro que ese precio (el resto también lo será)."""
-        await self.start()
         if not re.search(r"[?&]sort=price_low\b", url):
             stop_above = None
         key = (url, max_pages, stop_above)
@@ -364,7 +386,12 @@ class SwappaScraper:
             if use_cache and hit and time.monotonic() - hit[0] < self.cache_ttl_s:
                 log.info("Usando resultado reciente de %s", url)
                 return copy.deepcopy(hit[1])
-            res = await self._fetch_uncached(url, max_pages, stop_above)
+            await self.start()  # dentro del candado: tras reciclar, nunca dos navegadores sobre el mismo perfil
+            try:
+                res = await self._fetch_uncached(url, max_pages, stop_above)
+            finally:
+                if self.s.low_resources:
+                    await self._recycle()
             now = time.monotonic()
             self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self.cache_ttl_s}
             self._cache[key] = (now, res)
@@ -403,11 +430,15 @@ class SwappaScraper:
 
     async def debug_dump(self, url: str, out_dir: Path) -> dict[str, Any]:
         """Guarda HTML, captura, JSON interceptado y lo que se extrajo. Para ajustar el parser."""
-        await self.start()
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         async with self._lock:
-            data = await self._load_page(url, keep_html=True)
+            await self.start()
+            try:
+                data = await self._load_page(url, keep_html=True)
+            finally:
+                if self.s.low_resources:
+                    await self._recycle()
         listings = self._listings_from_data(data)
         files = {
             "html": out_dir / f"{stamp}-page.html",
