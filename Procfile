@@ -1,1 +1,1 @@
-worker: python3 main.py run_bot_polling
+worker: python -m swappa_monitor bot

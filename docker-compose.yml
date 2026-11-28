@@ -1,0 +1,10 @@
+services:
+  swappa-monitor:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    shm_size: "1gb"        # Chromium necesita memoria compartida
+    restart: unless-stopped

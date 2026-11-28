@@ -1,5 +1,7 @@
-python-telegram-bot
-undetected-chromedriver
-beautifulsoup4
-requests
-psycopg2-binary
+python-telegram-bot>=21.6,<23
+playwright>=1.48
+python-dotenv>=1.0
+psycopg2-binary>=2.9   # PostgreSQL (Heroku / DATABASE_URL)
+
+# Opcionales:
+# patchright           # fork de Playwright más difícil de detectar; se usa solo si está instalado
