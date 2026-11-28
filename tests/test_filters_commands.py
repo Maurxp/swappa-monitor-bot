@@ -85,3 +85,30 @@ def test_legacy_reminder_id_is_not_a_watch_number():
     assert _id_arg(SimpleNamespace(args=["3"])) == 3
     assert _id_arg(SimpleNamespace(args=["#3"])) == 3
     assert _id_arg(SimpleNamespace(args=["reminder_123456789_1700000000"])) is None
+
+
+def test_send_uses_bot_not_its_user(tmp_path):
+    """telegram.Bot.bot es el User del bot: send() debe usar el Bot (o Application.bot)."""
+    import asyncio
+
+    from telegram import Bot
+    from swappa_monitor.bot import MonitorBot
+    from swappa_monitor.config import Settings
+
+    sent = []
+
+    class FakeBot(Bot):
+        def __init__(self):
+            pass
+
+        @property
+        def bot(self):  # como en PTB: el User propio, sin send_message(chat_id=...)
+            return object()
+
+        async def send_message(self, **kw):
+            sent.append(kw)
+
+    mb = MonitorBot(Settings(data_dir=tmp_path, database_url=""))
+    fb = FakeBot()
+    asyncio.run(mb.send(fb, 1, "<b>hola</b>"))
+    assert [m["chat_id"] for m in sent] == [1]

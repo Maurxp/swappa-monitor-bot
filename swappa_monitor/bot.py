@@ -72,7 +72,8 @@ class MonitorBot:
 
     # ------------------------------------------------------------------ util
     async def send(self, app_or_bot, chat_id: str | int, text: str) -> None:
-        bot = getattr(app_or_bot, "bot", app_or_bot)
+        # Application -> .bot. Ojo: telegram.Bot también tiene .bot, pero es el User del propio bot.
+        bot = app_or_bot.bot if isinstance(app_or_bot, Application) else app_or_bot
         try:
             await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML,
                                    link_preview_options=NO_PREVIEW)
