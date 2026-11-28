@@ -237,7 +237,8 @@ class MonitorBot:
             except Exception:
                 log.exception("No pude importar las alertas del bot anterior (sigo sin ellas)")
         await self.scraper.start()
-        app.create_task(self.scheduler_loop(app))
+        # post_init corre antes de que la app esté "running": la tarea se guarda y se cancela al apagar.
+        self._scheduler_task = asyncio.get_running_loop().create_task(self.scheduler_loop(app))
         await app.bot.set_my_commands([
             ("watch", "Crear alerta"), ("list", "Ver alertas"), ("check", "Revisar ahora"),
             ("pause", "Pausar"), ("resume", "Reanudar"), ("delete", "Eliminar"),
@@ -245,6 +246,13 @@ class MonitorBot:
         ])
 
     async def _post_shutdown(self, app: Application) -> None:
+        task = getattr(self, "_scheduler_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await self.scraper.close()
         self.store.close()
 
