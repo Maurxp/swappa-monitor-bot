@@ -4,16 +4,18 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from html import escape
 
 from .config import Settings
 from .filters import matches
 from .models import Listing, Watch
-from .notifier import format_alert
-from .scraper import BlockedError, SwappaScraper
+from .notifier import check_failed, check_recovered, format_alert, no_results, parser_broken
+from .scraper import BlockedError, SwappaScraper, fetch_plan
 from .storage import Store
 
 log = logging.getLogger(__name__)
+
+# Los fallos sueltos (un corte de red) no se notifican: solo a partir de este número seguido.
+NOTIFY_AFTER_FAILS = 3
 
 
 @dataclass
@@ -32,20 +34,16 @@ async def run_watch(scraper: SwappaScraper, store: Store, watch: Watch, settings
     out = RunOutcome()
     now = int(time.time())
     try:
-        result = await scraper.fetch(watch.url, watch.filters.max_pages, stop_above=watch.filters.max_price)
+        url, pages, stop = fetch_plan(watch.url, watch.filters.pages, watch.filters.max_price)
+        result = await scraper.fetch(url, pages, stop_above=stop)
     except Exception as e:  # red, bloqueo, timeout...
         fails = watch.fail_count + 1
         store.update_status(watch.id, last_checked=now, fail_count=fails)
         out.error = f"{type(e).__name__}: {e}"
         log.warning("Alerta #%s falló (%d seguidas): %s", watch.id, fails, out.error)
-        # Aviso al 3.er fallo seguido (los cortes sueltos no molestan) y luego cada 48.
-        if full or fails == 3 or fails % 48 == 0:
-            hint = ("Swappa pidió verificación anti-bot. Prueba BROWSER_CHANNEL=chrome, HEADLESS=false o un proxy."
-                    if isinstance(e, BlockedError) else "Reintentaré en la próxima revisión.")
-            out.messages.append(
-                f"⚠️ <b>{escape(watch.name)}</b> (#{watch.id}): no pude revisar Swappa "
-                f"({fails} fallo(s) seguidos).\n<code>{escape(out.error[:300])}</code>\n{hint}"
-            )
+        # Al usuario, un texto claro (el detalle técnico queda en los logs). Luego se recuerda cada 48 fallos.
+        if full or fails == NOTIFY_AFTER_FAILS or fails % 48 == 0:
+            out.messages.append(check_failed(watch, fails, isinstance(e, BlockedError)))
         return out
 
     listings = result.listings
@@ -66,11 +64,11 @@ async def run_watch(scraper: SwappaScraper, store: Store, watch: Watch, settings
     store.mark_seen(watch.id, matched)
     out.messages.extend(format_alert(watch, new, drops, settings.max_results_per_message, full=full))
     if full and not matched:
-        out.messages.append(f"😥 <b>{escape(watch.name)}</b> (#{watch.id}): ahora mismo nada cumple tus filtros "
-                            f"({len(listings)} anuncios revisados). Te aviso cuando aparezca algo.")
+        out.messages.append(no_results(watch, len(listings)))
 
-    if watch.fail_count:
-        out.messages.append(f"✅ <b>{escape(watch.name)}</b> (#{watch.id}): vuelvo a poder revisar Swappa.")
+    # "Ya puedo revisar" solo si antes se le avisó del problema.
+    if watch.fail_count >= NOTIFY_AFTER_FAILS:
+        out.messages.append(check_recovered(watch))
 
     # Salud del parser: si no leemos ningún anuncio, puede que Swappa haya cambiado la página.
     empty = watch.empty_count + 1 if not listings else 0
@@ -78,13 +76,8 @@ async def run_watch(scraper: SwappaScraper, store: Store, watch: Watch, settings
     surely_broken = not listings and (result.total_reported or 0) > 0
     if not listings and not alerted and (surely_broken or empty >= settings.empty_alert_after):
         alerted = True
-        reason = (f"la página dice que hay {result.total_reported} anuncios pero no pude leer ninguno"
-                  if surely_broken else f"llevo {empty} revisiones seguidas sin leer ningún anuncio")
-        out.messages.append(
-            f"🛠️ <b>{escape(watch.name)}</b> (#{watch.id}): {reason}. Es posible que Swappa haya cambiado "
-            f"su página. Ejecuta <code>python -m swappa_monitor debug \"{escape(watch.url)}\"</code> "
-            f"o usa /debug {watch.id} y comparte los archivos generados."
-        )
+        log.warning("Alerta #%s: posible cambio en la página de Swappa (%s)", watch.id, watch.url)
+        out.messages.append(parser_broken(watch, result.total_reported if surely_broken else None, empty))
     if listings:
         alerted = False
     store.update_status(watch.id, last_checked=now, fail_count=0, empty_count=empty, health_alerted=alerted)

@@ -53,7 +53,7 @@ def parse_interval(s: str) -> int:
         return int(s) * 60
     m = INTERVAL_RE.match(s)
     if not m or not any(m.groups()):
-        raise CommandError(f"Frecuencia no válida: {s} (usa 15m, 2h, 1d, 1h30m)")
+        raise CommandError(f"La frecuencia «{s}» no es válida. Usa, por ejemplo, 15m, 2h, 1d o 1h30m.")
     d, h, mi = (int(g) if g else 0 for g in m.groups())
     return d * 86400 + h * 3600 + mi * 60
 
@@ -76,7 +76,7 @@ def _number(v: str, what: str) -> float:
     try:
         return float(v.replace("$", "").replace(",", ""))
     except ValueError:
-        raise CommandError(f"{what} no válido: {v}") from None
+        raise CommandError(f"{what}: «{v}» no es un número válido.") from None
 
 
 def parse_watch_args(text: str, default_interval_s: int, min_interval_s: int) -> WatchSpec:
@@ -127,7 +127,7 @@ def parse_watch_args(text: str, default_interval_s: int, min_interval_s: int) ->
             elif key in ("every", "cada", "freq", "interval"):
                 interval = parse_interval(val)
             elif key in ("pages", "paginas", "páginas"):
-                f.max_pages = max(1, min(10, int(_number(val, "Páginas"))))
+                f.pages = 0 if val.lower() in ("auto", "0") else max(1, min(10, int(_number(val, "Páginas"))))
             elif key in ("drops", "bajadas"):
                 f.price_drops = val.lower() not in ("off", "no", "0", "false")
             elif key in ("name", "nombre"):
@@ -136,7 +136,7 @@ def parse_watch_args(text: str, default_interval_s: int, min_interval_s: int) ->
                 values = [v.strip() for v in val.split(",") if v.strip()]
                 setattr(f, LIST_KEYS[key], [to_condition(v) for v in values] if LIST_KEYS[key] == "conditions" else values)
             else:
-                raise CommandError(f"Parámetro desconocido: {key}")
+                raise CommandError(f"No conozco el filtro «{key}». Mira la lista de filtros disponibles.")
             continue
         low = tok.lower()
         if low in CONDITIONS or " " in low and normalize_condition(low):
@@ -148,11 +148,12 @@ def parse_watch_args(text: str, default_interval_s: int, min_interval_s: int) ->
         elif INTERVAL_RE.match(low) and any(INTERVAL_RE.match(low).groups()):
             interval = parse_interval(low)
         else:
-            raise CommandError(f"No entendí «{tok}». Usa clave=valor, p. ej. max=550 cond=mint bat=90 every=30m")
+            raise CommandError(f"No entendí «{tok}». Escribe los filtros como filtro=valor, por ejemplo: "
+                               "max=550 cond=mint bat=90 every=30m")
 
     for c in f.conditions:
         if c not in CONDITIONS:
-            raise CommandError(f"Condición no válida: {c} (usa {', '.join(CONDITIONS)})")
+            raise CommandError(f"La condición «{c}» no existe. Usa new, mint, good o fair.")
     if not 0 <= f.min_battery <= 100:
         raise CommandError("La batería debe estar entre 0 y 100.")
     if interval < min_interval_s:

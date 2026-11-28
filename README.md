@@ -79,11 +79,13 @@ En una Raspberry Pi (ARM64) funciona igual. Si Playwright no trae Chromium para 
 | `include=` `exclude=` | `exclude=cracked,"for parts"` | Busca en el título y en el texto de la tarjeta |
 | `seller_exclude=` | `seller_exclude=fulano` | |
 | `every=` | `15m`, `2h`, `1d` | Mínimo `MIN_INTERVAL_MINUTES` (10 por defecto) |
-| `pages=` | `pages=5` | 50 anuncios por página |
+| `pages=` | `pages=5` | Por defecto **automático**: con `max=`, ordena por precio y pasa páginas hasta superar el máximo (tope 10). Sin `max=`, 3 páginas. 50 anuncios por página |
 | `drops=off` | | No avisar de bajadas de precio |
 | `name=` | `name="iPhone barato"` | |
 
 **Tip:** aplica primero en la web de Swappa todos los filtros que ofrece (operador, almacenamiento, condición, orden) y pega esa URL. Así se cargan menos páginas y el bot solo afina lo que la web no permite filtrar.
+
+`/help` tiene secciones con botones (crear, filtros, gestionar, cómo funciona) y `/list` muestra botones por alerta para revisar, pausar o eliminar.
 
 Otros comandos: `/list`, `/check N` (revisa ya y muestra todo lo que cumple), `/pause N`, `/resume N`, `/delete N`, `/debug N` e `/id`.
 

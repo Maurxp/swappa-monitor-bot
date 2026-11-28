@@ -42,7 +42,7 @@ class Filters:
     include: list[str] = field(default_factory=list)      # todas estas palabras deben aparecer
     exclude: list[str] = field(default_factory=list)      # ninguna de estas puede aparecer
     exclude_sellers: list[str] = field(default_factory=list)
-    max_pages: int = 3
+    pages: int = 0                    # 0 = automático (ver scraper.fetch_plan); 1-10 = fijo
     price_drops: bool = True          # avisar también si un anuncio ya visto baja de precio
 
     def to_dict(self) -> dict[str, Any]:

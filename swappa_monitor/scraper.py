@@ -31,6 +31,8 @@ log = logging.getLogger(__name__)
 
 BLOCK_TITLE_RE = re.compile(r"just a moment|attention required|access denied|verify you are human|un momento", re.I)
 BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+TRANSIENT_NET_RE = re.compile(r"ERR_(NETWORK_CHANGED|CONNECTION_RESET|CONNECTION_CLOSED|INTERNET_DISCONNECTED|"
+                              r"NAME_NOT_RESOLVED|NETWORK_IO_SUSPENDED|TIMED_OUT|EMPTY_RESPONSE)")
 # Con pocos recursos (Heroku) solo se cargan swappa.com, Cloudflare (su verificación anti-bot) y CDNs comunes:
 # anuncios, analítica e iframes de terceros multiplican la memoria de Chrome y no aportan nada al scraping.
 ALLOWED_HOST_SUFFIXES = ("swappa.com", "cloudflare.com", "jsdelivr.net", "jquery.com", "unpkg.com",
@@ -193,13 +195,37 @@ def page_url(base: str, page: int) -> str:
     return urlunparse(parts._replace(query=urlencode(q)))
 
 
+AUTO_MAX_PAGES = 10      # tope de páginas en modo automático (50 anuncios por página)
+DEFAULT_PAGES = 3        # sin precio máximo o con otro orden no se puede saber cuándo parar
+
+
+def fetch_plan(url: str, pages: int, max_price: float | None) -> tuple[str, int, float | None]:
+    """Qué URL cargar, cuántas páginas como máximo y a partir de qué precio dejar de paginar.
+
+    Automático (pages=0) con precio máximo: se ordena por precio ascendente (sort=price_low, sin tocar la URL
+    guardada) y se pasan páginas hasta ver un anuncio más caro que el máximo, con un tope de AUTO_MAX_PAGES.
+    Así una alerta con varias condiciones (Good + Mint) no se queda corta.
+    """
+    parts = urlparse(url)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    sort = next((v for k, v in query if k == "sort"), None)
+    if max_price is not None and sort is None:
+        query.append(("sort", "price_low"))
+        url, sort = urlunparse(parts._replace(query=urlencode(query))), "price_low"
+    sorted_by_price = sort == "price_low"
+    stop = max_price if (sorted_by_price and max_price is not None) else None
+    if pages:
+        return url, pages, stop
+    return url, (AUTO_MAX_PAGES if stop is not None else DEFAULT_PAGES), stop
+
+
 def normalize_swappa_url(url: str) -> str:
     url = url.strip().strip("<>")
     if not url.startswith("http"):
         url = "https://" + url.lstrip("/")
     parts = urlparse(url)
     if not parts.netloc.endswith("swappa.com"):
-        raise ValueError("La URL debe ser de swappa.com")
+        raise ValueError("La URL tiene que ser de swappa.com, por ejemplo: https://swappa.com/listings/apple-iphone-15")
     return url
 
 
@@ -318,7 +344,16 @@ class SwappaScraper:
 
         page.on("response", on_response)
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            for attempt in range(1, 4):
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+                    break
+                except Exception as e:  # cortes de red al arrancar el dyno, resets puntuales...
+                    if attempt == 3 or not TRANSIENT_NET_RE.search(str(e)):
+                        raise
+                    log.info("Error de red transitorio (%s); reintento %d/2", TRANSIENT_NET_RE.search(str(e))[0],
+                             attempt)
+                    await asyncio.sleep(3 * attempt)
 
             # Página de verificación anti-bot: esperamos a que se resuelva sola.
             deadline = time.monotonic() + 30
@@ -422,7 +457,10 @@ class SwappaScraper:
                     break
             if not new:
                 break
-            if stop_above is not None and any(l.price and l.price > stop_above for l in new):
+            # Orden ascendente: si los últimos anuncios de la página ya superan el máximo, las siguientes también.
+            # (Se miran los últimos y no "alguno": un destacado caro arriba no debe cortar la búsqueda.)
+            tail = [l.price for l in new if l.price][-5:]
+            if stop_above is not None and tail and min(tail) > stop_above:
                 log.info("Página %d ya supera $%s (orden por precio): no hace falta seguir", n, stop_above)
                 break
         return ScrapeResult(listings=all_listings, pages_loaded=pages_loaded,

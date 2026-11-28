@@ -49,12 +49,13 @@ async def _check_once(settings: Settings) -> int:
 async def _scrape(settings: Settings, url: str, filters_text: str | None, as_json: bool) -> None:
     from .commands import parse_watch_args
     from .filters import rejection_reason
-    from .scraper import SwappaScraper, normalize_swappa_url
+    from .scraper import SwappaScraper, fetch_plan, normalize_swappa_url
 
     url = normalize_swappa_url(url)
     spec = parse_watch_args(f"{url} {filters_text or ''}", settings.default_interval_s, 0)
     async with SwappaScraper(settings) as sc:
-        res = await sc.fetch(url, spec.filters.max_pages)
+        plan_url, pages, stop = fetch_plan(url, spec.filters.pages, spec.filters.max_price)
+        res = await sc.fetch(plan_url, pages, stop_above=stop)
     if as_json:
         print(json.dumps([l.to_dict() for l in res.listings], ensure_ascii=False, indent=2))
         return

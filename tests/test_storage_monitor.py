@@ -61,9 +61,9 @@ def test_health_alert_and_error_recovery(tmp_path):
         o = run(run_watch(scraper, store, store.get_watch(w.id), s))
         assert o.error and o.messages == []
     o = run(run_watch(scraper, store, store.get_watch(w.id), s))
-    assert o.error and "no pude revisar" in o.messages[0]      # 3.er fallo seguido: aviso
+    assert o.error and "No pude conectar" in o.messages[0]      # 3.er fallo seguido: aviso
     o = run(run_watch(scraper, store, store.get_watch(w.id), s))
-    assert any("vuelvo a poder" in m for m in o.messages)
+    assert any("Ya puedo revisar" in m for m in o.messages)
     assert store.get_watch(w.id).health_alerted is False
 
 
